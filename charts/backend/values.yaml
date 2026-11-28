@@ -328,6 +328,23 @@ clickhouse:
         initialDelaySeconds: 50
         periodSeconds: 5
         timeoutSeconds: 3
+    # Extra ClickHouse server config, mounted as config.d/extra-config.xml. Changing it restarts
+    # the pod; ClickHouse refuses to start on invalid settings, so test changes first.
+    # Example: shrink the merge pool on a small instance. The merge_tree number_of_free_entries_*
+    # values must not exceed background_pool_size * background_merges_mutations_concurrency_ratio
+    # (8 here; their defaults are 8, 20 and 25), or ClickHouse exits with BAD_ARGUMENTS.
+    #   extraConfig: |
+    #     <clickhouse>
+    #         <background_pool_size>4</background_pool_size>
+    #         <background_merges_mutations_concurrency_ratio>2</background_merges_mutations_concurrency_ratio>
+    #         <merges_mutations_memory_usage_soft_limit>4294967296</merges_mutations_memory_usage_soft_limit>
+    #         <merge_tree>
+    #             <number_of_free_entries_in_pool_to_lower_max_size_of_merge>2</number_of_free_entries_in_pool_to_lower_max_size_of_merge>
+    #             <number_of_free_entries_in_pool_to_execute_mutation>4</number_of_free_entries_in_pool_to_execute_mutation>
+    #             <number_of_free_entries_in_pool_to_execute_optimize_entire_partition>4</number_of_free_entries_in_pool_to_execute_optimize_entire_partition>
+    #         </merge_tree>
+    #     </clickhouse>
+    extraConfig: ""
   use_existing:
     host: ""  # Must include protocol and port: http://myhost:8123 or https://myhost:8443
               # NOTE: Only the HTTP interface port is supported due to limitations in the official ClickHouse Rust client. The native protocol port (9000) is not supported.
@@ -844,7 +861,6 @@ services:
       # Individual service affinity takes precedence over common affinity
 
   worker:
-    enabled: false
     image:
       repository: zymtrace-backend
       tag: ""

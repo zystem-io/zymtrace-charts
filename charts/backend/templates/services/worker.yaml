@@ -1,4 +1,3 @@
-{{- if .Values.services.worker.enabled | default false }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -106,4 +105,3 @@ spec:
     app: {{ include "zymtrace.resourceName" (list $ "worker") }}
 ---
 {{- include "zymtrace.hpa" (list $ "worker" .Values.services.worker) }}
-{{- end }}

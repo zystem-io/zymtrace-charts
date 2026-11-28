@@ -1,5 +1,5 @@
 #  Zymtrace Backend Chart
-![Chart: 26.11.0](https://img.shields.io/badge/Chart-26.11.0-blue) ![App: 26.11.0](https://img.shields.io/badge/App-26.11.0-yellow)
+![Chart: 26.11.1](https://img.shields.io/badge/Chart-26.11.1-blue) ![App: 26.11.1](https://img.shields.io/badge/App-26.11.1-yellow)
 
 Deploy zymtrace's self-hosted backend services - a complete observability platform for CPU and GPU profiling.
 
@@ -359,6 +359,7 @@ For detailed AI Assistant configuration, see the [AI Assistant documentation](ht
 | clickhouse.create.storage.className | string | Storage class name |
 | clickhouse.create.storage.existing_pvc.pvcName | string | Name of existing PVC to use |
 | clickhouse.create.storage.existing_pvc.subPath | string | Optional: subdirectory within PVC (useful for shared storage) |
+| clickhouse.create.extraConfig | string | Extra ClickHouse server config XML, mounted as `config.d/extra-config.xml`; changing it restarts the pod. See values.yaml for a merge-pool example and its constraints |
 | clickhouse.use_existing.host | string | External ClickHouse URL (http://host:8123) |
 | clickhouse.use_existing.user | string | External ClickHouse username |
 | clickhouse.use_existing.password | string | External ClickHouse password |

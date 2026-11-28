@@ -18,6 +18,10 @@ data:
         <part_log><ttl>event_time + INTERVAL 23 HOUR DELETE</ttl></part_log>
         <text_log><ttl>event_time + INTERVAL 23 HOUR DELETE</ttl></text_log>
     </clickhouse>
+  {{- with .Values.clickhouse.create.extraConfig }}
+  extra-config.xml: |
+    {{- . | nindent 4 }}
+  {{- end }}
 
 ---
 apiVersion: apps/v1
@@ -38,6 +42,11 @@ spec:
     metadata:
       labels:
         app: {{ include "zymtrace.resourceName" (list $ "clickhouse") }}
+      {{- with .Values.clickhouse.create.extraConfig }}
+      annotations:
+        # config.d files are mounted via subPath and never live-update; roll the pod on change.
+        checksum/clickhouse-extra-config: {{ . | sha256sum }}
+      {{- end }}
     spec:
       {{- include "zymtrace.dbNodeSelector" (list "clickhouse" $) | nindent 6 }}
       {{- include "zymtrace.dbTolerations" (list "clickhouse" $) | nindent 6 }}
@@ -62,6 +71,11 @@ spec:
             - name: config
               mountPath: /etc/clickhouse-server/config.d/system-logs.xml
               subPath: system-logs.xml
+            {{- if .Values.clickhouse.create.extraConfig }}
+            - name: config
+              mountPath: /etc/clickhouse-server/config.d/extra-config.xml
+              subPath: extra-config.xml
+            {{- end }}
           livenessProbe:
             exec:
               command:
