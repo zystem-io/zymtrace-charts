@@ -38,9 +38,17 @@ profiler:
     capabilities:
       add:
         - SYS_ADMIN # CAP_SYS_ADMIN is required
-  cudaProfiler:
-    enabled: false # Set to true to enable CUDA profiler. Override with --set profiler.cudaProfiler.enabled=true
-    hostMountPath: "/var/lib/zymtrace/profiler" #can't use the standard /opt/zymtrace/profiler path because GKE mounts /opt as readonly for secuirty reasons.
+  # GPU profiler for NVIDIA (CUDA) and AMD (ROCm) GPUs.
+  gpuProfiler:
+    # Set to true to enable GPU profiling. Override with --set profiler.gpuProfiler.enabled=true
+    # Defaults to false. When unset, falls back to the deprecated cudaProfiler.enabled.
+    enabled: null
+    # Host directory for the GPU profiler libraries. Defaults to /var/lib/zymtrace/profiler.
+    # When unset, falls back to the deprecated cudaProfiler.hostMountPath.
+    # Can't use the standard /opt/zymtrace/profiler path because GKE mounts /opt as readonly for security reasons.
+    hostMountPath: null
+  # cudaProfiler.enabled and cudaProfiler.hostMountPath are deprecated, use gpuProfiler instead.
+  # The chart still reads them when the matching gpuProfiler value is unset.
   args:
     # For all available arguments, see: https://docs.zymtrace.com/profiler-cli-args
     # Override the collection agent with: --set profiler.args[0]="-collection-agent=your-service.namespace.svc.cluster.local:80"
@@ -133,6 +141,9 @@ profiler:
   tolerations:
     # Allow deploying to GPU nodes.
     - key: "nvidia.com/gpu"
+      operator: "Exists"
+      effect: "NoSchedule"
+    - key: "amd.com/gpu"
       operator: "Exists"
       effect: "NoSchedule"
   affinity:

@@ -50,8 +50,8 @@ spec:
             - name: sys-kernel-debug
               mountPath: /sys/kernel/debug
               readOnly: true
-            {{- if .Values.profiler.cudaProfiler.enabled }}
-            # Mount the target directory for CUDA profiler
+            {{- if include "zymtrace.profiler.gpuProfilerEnabled" . }}
+            # Mount the target directory for the GPU profiler libraries
             - name: zymtrace-cuda-profiler
               mountPath: "/opt/zymtrace-cuda-profiler"
             {{- end }}
@@ -67,11 +67,11 @@ spec:
             path: /sys/kernel/debug
             type: Directory
         
-        {{- if .Values.profiler.cudaProfiler.enabled }}
-        # CUDA profiler target volume (host directory)
+        {{- if include "zymtrace.profiler.gpuProfilerEnabled" . }}
+        # GPU profiler target volume (host directory)
         - name: zymtrace-cuda-profiler
           hostPath:
-            path: {{ .Values.profiler.cudaProfiler.hostMountPath }}
+            path: {{ include "zymtrace.profiler.gpuProfilerHostMountPath" . }}
             type: DirectoryOrCreate
         {{- end }}
       nodeSelector:

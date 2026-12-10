@@ -187,3 +187,28 @@ ZYMTRACE_AUTH_TOKEN environment variable, sourced from a Secret
 {{- end }}
 {{- end }}
 {{- end -}}
+
+{{/*
+Whether GPU profiling (CUDA and ROCm) is enabled.
+An unset gpuProfiler.enabled falls back to the deprecated cudaProfiler.enabled.
+dig tolerates missing keys, e.g. on `helm upgrade --reuse-values` from an older release.
+*/}}
+{{- define "zymtrace.profiler.gpuProfilerEnabled" -}}
+{{- $enabled := dig "gpuProfiler" "enabled" nil .Values.profiler -}}
+{{- if kindIs "invalid" $enabled -}}
+{{- $enabled = dig "cudaProfiler" "enabled" false .Values.profiler -}}
+{{- end -}}
+{{- if $enabled -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+Host directory for the GPU profiler libraries.
+An unset gpuProfiler.hostMountPath falls back to the deprecated cudaProfiler.hostMountPath.
+*/}}
+{{- define "zymtrace.profiler.gpuProfilerHostMountPath" -}}
+{{- dig "gpuProfiler" "hostMountPath" "" .Values.profiler
+    | default (dig "cudaProfiler" "hostMountPath" "" .Values.profiler)
+    | default "/var/lib/zymtrace/profiler" -}}
+{{- end -}}
