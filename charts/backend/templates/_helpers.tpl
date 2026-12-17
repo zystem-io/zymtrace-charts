@@ -174,6 +174,25 @@ Used when licenseKeySecretName or privateKey/publicKeySecretName are set.
     secretKeyRef:
       name: {{ $chSecret }}
       key: {{ $chKey }}
+- name: WORKER__CLICKHOUSE__PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ $chSecret }}
+      key: {{ $chKey }}
+{{- end }}
+{{- if and (eq $root.Values.nats.mode "use_existing") $root.Values.nats.use_existing.passwordSecretName }}
+{{- $natsSecret := $root.Values.nats.use_existing.passwordSecretName }}
+{{- $natsKey := default "password" $root.Values.nats.use_existing.passwordSecretKey }}
+- name: INGEST__NATS__PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ $natsSecret }}
+      key: {{ $natsKey }}
+- name: WORKER__NATS__PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ $natsSecret }}
+      key: {{ $natsKey }}
 {{- end }}
 {{- if and (eq $root.Values.postgres.mode "use_existing") $root.Values.postgres.use_existing.passwordSecretName }}
 {{- $pgSecret := $root.Values.postgres.use_existing.passwordSecretName }}
@@ -322,9 +341,13 @@ envFrom:
       name: {{ include "zymtrace.resourceName" (list $root "auth-config") }}
   - secretRef:
       name: {{ include "zymtrace.resourceName" (list $root "auth-secrets") }}
-{{- if or (eq $service "ingest") (eq $service "web") }}
+{{- if or (eq $service "ingest") (eq $service "web") (eq $service "worker") }}
   - secretRef:
       name: {{ include "zymtrace.resourceName" (list $root "clickhouse-secrets") }}
+{{- end }}
+{{- if or (eq $service "ingest") (eq $service "worker") }}
+  - secretRef:
+      name: {{ include "zymtrace.resourceName" (list $root "nats-secrets") }}
 {{- end }}
 {{- if and (eq $service "web") $root.Values.aiAssistant.enabled }}
   - secretRef:
@@ -341,6 +364,8 @@ envFrom:
       name: {{ include "zymtrace.resourceName" (list $root "postgres-secrets") }}
   - secretRef:
       name: {{ include "zymtrace.resourceName" (list $root "storage-secrets") }}
+  - secretRef:
+      name: {{ include "zymtrace.resourceName" (list $root "nats-secrets") }}
 {{- end }}
 {{- if eq $service "symdb" }}
   - secretRef:
@@ -743,4 +768,131 @@ The logic that finally worked is:
 {{- end -}}
 {{- end -}}
 {{- if $needsMigration -}}true{{- end -}}
+{{- end }}
+
+{{/*
+We parse a Kubernetes storage quantity (such as 30Gi, 1.5Ti, 500Mi, or raw integer bytes)
+into exact int64 bytes using integer math so Helm templates never lose precision to floats.
+The argument is (list <values key> <quantity>); the key tells the user which setting to fix.
+*/}}
+{{- define "zymtrace.parseQuantityBytes" -}}
+{{- $key := index . 0 -}}
+{{- $raw := index . 1 -}}
+{{- $expected := "expected a Kubernetes quantity like 30Gi, 500Mi, 1Ti, or integer bytes" -}}
+{{- $str := "" -}}
+{{- if kindIs "string" $raw -}}
+{{- $str = trim $raw -}}
+{{- else if not (kindIs "invalid" $raw) -}}
+{{- $str = printf "%.0f" (float64 $raw) -}}
+{{- end -}}
+{{- if not $str -}}
+{{- fail (printf "%s is not set (%s)" $key $expected) -}}
+{{- end -}}
+{{- if not (regexMatch "^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|k|M|G|T|P)?$" $str) -}}
+{{- fail (printf "%s is %q, which is not a valid quantity (%s)" $key $str $expected) -}}
+{{- end -}}
+{{- $suffix := regexReplaceAll "^[0-9]+(\\.[0-9]+)?" $str "" -}}
+{{- $num := trimSuffix $suffix $str -}}
+{{- $parts := splitList "." $num -}}
+{{- $wholeStr := regexReplaceAll "^0+" (index $parts 0) "" | default "0" -}}
+{{- $units := dict "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 "Pi" 1125899906842624 "k" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000 "P" 1000000000000000 -}}
+{{- $unit := int64 1 -}}
+{{- if $suffix -}}
+{{- $unit = int64 (index $units $suffix) -}}
+{{- end -}}
+{{- $bytes := mul (int64 $wholeStr) $unit -}}
+{{- if gt (len $parts) 1 -}}
+{{- $frac := trunc 3 (index $parts 1) -}}
+{{- $fracTrimmed := regexReplaceAll "^0+" $frac "" -}}
+{{- if $fracTrimmed -}}
+{{- $scale := int64 1 -}}
+{{- range until (len $frac) -}}
+{{- $scale = mul $scale 10 -}}
+{{- end -}}
+{{- $bytes = add $bytes (div (mul (int64 $fracTrimmed) $unit) $scale) -}}
+{{- end -}}
+{{- end -}}
+{{- if le $bytes 0 -}}
+{{- fail (printf "%s is %q, which must be greater than zero" $key $str) -}}
+{{- end -}}
+{{- $bytes -}}
+{{- end }}
+
+{{/*
+DNS names of the NATS servers, separated by spaces.
+*/}}
+{{- define "zymtrace.natsServerHosts" -}}
+{{- /* Each single-replica StatefulSet (<name>-<i>) creates pod <name>-<i>-0 under the headless Service. */ -}}
+{{- $name := include "zymtrace.resourceName" (list . "nats") -}}
+{{- $headless := include "zymtrace.resourceName" (list . "nats-headless") -}}
+{{- $hosts := list -}}
+{{- range $i := until (int .Values.nats.create.replicas) -}}
+{{- $hosts = append $hosts (printf "%s-%d-0.%s" $name $i $headless) -}}
+{{- end -}}
+{{- join " " $hosts -}}
+{{- end }}
+
+{{/*
+Ingest publishes blocks up to 28 MiB, so we raise NATS max_payload above that size
+(NATS defaults to 1 MB and rejects larger publishes).
+*/}}
+{{- define "zymtrace.natsMaxPayload" -}}
+32MB
+{{- end }}
+
+{{/*
+We cap JetStream's per-replica max_file_store at 90% of the NATS replica storage size
+so 10% stays free for filesystem metadata, Raft logs, consumer state, and block overhead.
+*/}}
+{{- define "zymtrace.natsMaxFileStoreBytes" -}}
+{{- $storageBytes := int64 (include "zymtrace.parseQuantityBytes" (list "nats.create.storage.size" .Values.nats.create.storage.size)) -}}
+{{- div (mul $storageBytes 9) 10 -}}
+{{- end }}
+
+{{/*
+We set GOMEMLIMIT to 80% of the NATS memory limit so Go collects garbage before the pod reaches
+the limit. The other 20% stays free for page cache and socket buffers, which count against the
+container limit but not against GOMEMLIMIT. Without a memory limit, we return nothing.
+*/}}
+{{- define "zymtrace.natsGoMemLimitBytes" -}}
+{{- $memoryLimit := dig "limits" "memory" "" (.Values.nats.create.resources | default dict) -}}
+{{- if $memoryLimit -}}
+{{- $limitBytes := int64 (include "zymtrace.parseQuantityBytes" (list "nats.create.resources.limits.memory" $memoryLimit)) -}}
+{{- div (mul $limitBytes 8) 10 -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+We compute per-stream max_bytes across all 112 JetStream streams
+(96 event + 16 symbol, matching ingest-conf and worker-conf defaults).
+In create mode, we divide one replica's max_file_store by 112 so every replica stays
+below max_file_store even if it hosts all streams; when a stream reaches its own limit,
+JetStream evicts old messages cleanly, whereas hitting max_file_store rejects publishes.
+In use_existing mode, we read nats.use_existing.streamMaxBytes directly.
+Both modes require at least 32 MiB. NATS counts the subject, the headers and a record header
+against max_bytes, and it acknowledges and then discards a message that does not fit, so the
+cap must leave margin above the 28 MiB max ingest block.
+*/}}
+{{- define "zymtrace.natsStreamMaxBytes" -}}
+{{- $numStreams := int64 112 -}}
+{{- $minStreamBytes := int64 33554432 -}}
+{{- $streamMaxBytes := int64 0 -}}
+{{- $key := "" -}}
+{{- $value := "" -}}
+{{- $minValue := "" -}}
+{{- if eq .Values.nats.mode "create" -}}
+{{- $key = "nats.create.storage.size" -}}
+{{- $value = .Values.nats.create.storage.size -}}
+{{- $minValue = "4Gi" -}}
+{{- $streamMaxBytes = div (int64 (include "zymtrace.natsMaxFileStoreBytes" .)) $numStreams -}}
+{{- else -}}
+{{- $key = "nats.use_existing.streamMaxBytes" -}}
+{{- $value = .Values.nats.use_existing.streamMaxBytes -}}
+{{- $minValue = "32Mi" -}}
+{{- $streamMaxBytes = int64 (include "zymtrace.parseQuantityBytes" (list $key $value)) -}}
+{{- end -}}
+{{- if lt $streamMaxBytes $minStreamBytes -}}
+{{- fail (printf "%s (%v) gives each of the %d streams %d bytes, below the 32 MiB (%d bytes) needed to keep one max-size ingest block; set %s to at least %s" $key $value $numStreams $streamMaxBytes $minStreamBytes $key $minValue) -}}
+{{- end -}}
+{{- $streamMaxBytes -}}
 {{- end }}

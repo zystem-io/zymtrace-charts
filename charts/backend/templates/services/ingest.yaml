@@ -64,9 +64,9 @@ spec:
               path: /readiness
               port: {{ .Values.services.ingest.portHealth }}
             initialDelaySeconds: 15
-            periodSeconds: 10
-            timeoutSeconds: 5
-            failureThreshold: 5
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 2
           {{- end }}
 ---
 apiVersion: v1

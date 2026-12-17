@@ -561,6 +561,92 @@ storage:
   buckets:
     symbols: "zymtrace-symdb"
 
+nats:
+  mode: "create"  # "create" or "use_existing"
+  nodeSelector: {}
+  tolerations: []
+  # When empty and create.replicas > 1, we add preferred pod anti-affinity to spread NATS pods across nodes.
+  affinity: {}
+  streams:
+    # Seconds a message stays in each stream before NATS evicts it.
+    maxAgeSec: 3600
+    # How many NATS servers keep a copy of each stream (1 to 5, cannot exceed create.replicas).
+    # With 1, a multi-node cluster spreads streams across servers, so losing one server
+    # takes the streams on that server offline until it returns.
+    # With an external NATS, the KV buckets of the worker get the same number of copies.
+    replicas: 1
+    compression: false
+  create:
+    image:
+      repository: nats
+      tag: "2.15.3-alpine"
+    config:
+      user: "zymtrace"
+      password: "zymtrace123"
+      # NATS buffers up to this many bytes per client before disconnecting a slow consumer.
+      # Keep resources.limits.memory at least 4Gi above this limit so a lagging client does not OOM-kill NATS.
+      maxPending: "4GB"
+      jetstream:
+        maxMemoryStore: "256MB"
+      # We only write the cluster block into nats-server.conf when replicas > 1.
+      clusterName: "zymtrace"
+    service:
+      client:
+        port: 4222
+      cluster:
+        port: 6222
+      monitor:
+        port: 8222
+    # Use 1 for a single server, or an odd number (3, 5) for a JetStream cluster so Raft can hold a majority.
+    # Each server gets its own PVC. To survive a server outage, also set streams.replicas > 1.
+    replicas: 1
+    # When replicas > 1, we create a PDB (maxUnavailable: 1) so node drains keep a Raft majority online.
+    podDisruptionBudget:
+      enabled: true
+    resources:
+      requests:
+        cpu: "500m"
+        memory: "2Gi"
+      limits:
+        cpu: "2000m"
+        memory: "8Gi"
+    storage:
+      type: "persistent"  # "persistent" (one PVC per server) or "empty_dir"
+      # NATS replica storage size (per-replica PVC size; must be at least 4Gi).
+      # We automatically set JetStream's max_file_store to 90% of this size and cap each of the
+      # 112 streams (96 event + 16 symbol) at floor(max_file_store / 112).
+      size: 30Gi
+      className: ""
+    healthProbes:
+      startup:
+        periodSeconds: 5
+        timeoutSeconds: 3
+        failureThreshold: 60
+      liveness:
+        periodSeconds: 10
+        timeoutSeconds: 3
+        failureThreshold: 3
+      readiness:
+        periodSeconds: 5
+        timeoutSeconds: 3
+        failureThreshold: 3
+  use_existing:
+    addr: ""  # Example: nats://host:4222 (or tls:// for TLS). Enable JetStream on the target server.
+    user: ""
+    password: ""  # We ignore this field when you set passwordSecretName.
+    # Set this to read the password from an existing Kubernetes Secret so you keep credentials out of values files.
+    passwordSecretName: ""
+    passwordSecretKey: "password"
+    # Per-stream byte cap across all 112 streams (96 event + 16 symbol), passed to migrate.
+    # Accepts a Kubernetes quantity (like "256Mi") or integer bytes; must be at least 32Mi so a stream
+    # keeps a max-size 28 MiB ingest block (NATS discards a message that does not fit its stream).
+    # External NATS servers must enable JetStream and meet these minimums to run zymtrace:
+    #   max_payload    =  32MB                     (exactly: ingest publishes blocks up to 28 MiB, and worker refuses to consume when the value is larger)
+    #   max_pending    >= 4GB                      (keep the server memory limit at least 4Gi above max_pending)
+    #   max_file_store >= 112 * streamMaxBytes     (28 GiB at 256Mi default; safe for any replica layout)
+    #   replica_disk   >= max_file_store / 0.9     (leaves 10% for filesystem, Raft logs, and block overhead)
+    streamMaxBytes: "256Mi"
+
 # Application Services
 services:
   activateNetworkPolicies: true  # Dev CNIs like standard Flannel doesn't support NetworkPolicies. zymtrace will still create it, but it won't be enforced. 
@@ -616,17 +702,18 @@ services:
       minReplicas: 1
       maxReplicas: 10
       targetCPUUtilizationPercentage: 60
-      targetMemoryUtilizationPercentage: 70
+      targetMemoryUtilizationPercentage: 70  # Set to 0 to scale on CPU only.
       behavior:
+        # An overloaded service rejects or delays profiler data, so one step may double the pods.
         scaleUp:
           stabilizationWindowSeconds: 60
           policies:
            - type: Percent
-             value: 50
-             periodSeconds: 60
+             value: 100
+             periodSeconds: 15
            - type: Pods
-             value: 2
-             periodSeconds: 60
+             value: 4
+             periodSeconds: 15
         scaleDown:
           stabilizationWindowSeconds: 300
           policies:
@@ -649,23 +736,22 @@ services:
       #   team: zymtrace
     podAnnotations: {} # Extra annotations for the ingest pods, e.g. prometheus.io scrape hints.
     # Use common HPA settings unless you need service-specific values
-    #hpa:
+    hpa:
+      targetMemoryUtilizationPercentage: 0  # ingest scales on CPU only
     #  enabled: false
     #  minReplicas: 1
     #  targetCPUUtilizationPercentage: 80
     #  maxReplicas: 5
-    #  targetMemoryUtilizationPercentage: 80
-    # Health probe overrides - takes precedence over common healthProbes settings
-    #healthProbes:
-    #  liveness: true   # Override common setting for this service
-    #  readiness: true  # Override common setting for this service
+    healthProbes:
+      # Ingest can accept profiles while disconnected from NATS but cannot publish them.
+      readiness: true
     resources:
       requests:
         cpu: "500m"
-        memory: "512Mi"
+        memory: "1Gi"
       limits:
         cpu: "4000m"
-        memory: "2Gi"
+        memory: "4Gi"
     nodeSelector: {}
       # kubernetes.io/arch: amd64
       # workload-type: compute-intensive
@@ -743,12 +829,12 @@ services:
       labels: {}
     podAnnotations: {} # Extra annotations for the symdb pods, e.g. prometheus.io scrape hints.
     # Use common HPA settings unless you need service-specific values
-    #hpa:
+    hpa:
+      targetMemoryUtilizationPercentage: 0  # symdb scales on CPU only
     #  enabled: false
     #  minReplicas: 1
     #  targetCPUUtilizationPercentage: 80
     #  maxReplicas: 5
-    #  targetMemoryUtilizationPercentage: 80
     # Health probe overrides - takes precedence over common healthProbes settings
     #healthProbes:
     #  liveness: true   # Override common setting for this service
@@ -873,23 +959,23 @@ services:
       labels: {}
     podAnnotations: {} # Extra annotations for the worker pods, e.g. prometheus.io scrape hints.
     # Use common HPA settings unless you need service-specific values
-    #hpa:
+    hpa:
+      targetMemoryUtilizationPercentage: 0  # worker scales on CPU only
     #  enabled: false
     #  minReplicas: 1
     #  targetCPUUtilizationPercentage: 80
     #  maxReplicas: 5
-    #  targetMemoryUtilizationPercentage: 80
     # Health probe overrides - takes precedence over common healthProbes settings
     #healthProbes:
     #  liveness: true   # Override common setting for this service
     #  readiness: true  # Override common setting for this service
     resources:
       requests:
-        cpu: "200m"
-        memory: "512Mi"
-      limits:
-        cpu: "1000m"
+        cpu: "500m"
         memory: "1Gi"
+      limits:
+        cpu: "2000m"
+        memory: "8Gi"
     nodeSelector: {}
       # kubernetes.io/arch: amd64
     tolerations: []

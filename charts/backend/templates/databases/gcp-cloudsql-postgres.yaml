@@ -36,8 +36,6 @@ spec:
       app: {{ include "zymtrace.resourceName" (list $ "postgres-proxy") }}
   template:
     metadata:
-      annotations:
-        rollme: {{ randAlphaNum 5 | quote }}
       labels:
         app: {{ include "zymtrace.resourceName" (list $ "postgres-proxy") }}
     spec:

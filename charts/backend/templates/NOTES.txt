@@ -17,6 +17,7 @@
     3. Check database health:
        $ kubectl get pods -n {{ .Release.Namespace }} -l app=clickhouse
        $ kubectl get pods -n {{ .Release.Namespace }} -l app=postgres
+       $ kubectl get pods -n {{ .Release.Namespace }} -l app={{ include "zymtrace.resourceName" (list $ "nats") }}
 
     4. View application logs:
        $ kubectl logs -f -n {{ .Release.Namespace }} -l app={{ include "zymtrace.resourceName" (list $ "web") }}

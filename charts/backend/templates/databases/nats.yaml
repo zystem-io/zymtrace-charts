@@ -1,0 +1,252 @@
+{{- if eq .Values.nats.mode "create" }}
+{{- $nats := .Values.nats.create }}
+{{- $replicas := int $nats.replicas }}
+{{- if lt $replicas 1 }}
+{{- fail "nats.create.replicas must be at least 1" }}
+{{- end }}
+{{- if and (gt $replicas 1) (eq (mod $replicas 2) 0) }}
+{{- fail (printf "nats.create.replicas is %d; a JetStream cluster needs an odd number of servers (1, 3 or 5) to keep a Raft majority" $replicas) }}
+{{- end }}
+{{- $name := include "zymtrace.resourceName" (list $ "nats") }}
+{{- $headless := include "zymtrace.resourceName" (list $ "nats-headless") }}
+{{- if and (ne $nats.storage.type "persistent") (ne $nats.storage.type "empty_dir") }}
+{{- fail (printf "unsupported nats.create.storage.type %q — valid values are \"persistent\" or \"empty_dir\"" $nats.storage.type) }}
+{{- end }}
+{{- $configChecksum := include (print $.Template.BasePath "/config/nats-configmap.yaml") . | sha256sum }}
+# We create one single-replica StatefulSet and one standalone PVC per NATS server so
+# helm upgrade can expand storage.size in place (Kubernetes forbids editing StatefulSet
+# volumeClaimTemplates). Each StatefulSet gives its pod a stable name (<name>-<i>-0) for
+# JetStream Raft server_name and starts all servers in parallel so a cluster can form quorum.
+# Tradeoff: config or image changes roll all replicas at once.
+{{- range $i := until $replicas }}
+{{- $instance := printf "%s-%d" $name $i }}
+{{- if eq $nats.storage.type "persistent" }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $instance }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "zymtrace.labels" $ | nindent 4 }}
+    app: {{ $name }}
+    nats-replica: {{ $instance }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- if $nats.storage.className }}
+  storageClassName: {{ $nats.storage.className }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $nats.storage.size }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $instance }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "zymtrace.labels" $ | nindent 4 }}
+    app: {{ $name }}
+    nats-replica: {{ $instance }}
+spec:
+  serviceName: {{ $headless }}
+  replicas: 1
+  selector:
+    matchLabels:
+      app: {{ $name }}
+      nats-replica: {{ $instance }}
+  template:
+    metadata:
+      labels:
+        app: {{ $name }}
+        nats-replica: {{ $instance }}
+      annotations:
+        # Kubernetes does not restart pods on ConfigMap edits, so we hash the config
+        # here to trigger a rolling restart when nats-server.conf changes.
+        checksum/config: {{ $configChecksum }}
+    spec:
+      {{- include "zymtrace.dbNodeSelector" (list "nats" $) | nindent 6 }}
+      {{- include "zymtrace.dbTolerations" (list "nats" $) | nindent 6 }}
+      {{- if $.Values.nats.affinity }}
+      affinity:
+        {{- toYaml $.Values.nats.affinity | nindent 8 }}
+      {{- else if gt $replicas 1 }}
+      # We spread NATS pods across nodes so losing one node takes down at most one server.
+      # For example, if two pods of a 3-node cluster land on the same node, losing that node
+      # breaks Raft quorum.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: {{ $name }}
+      {{- end }}
+      # We give the pod 60s to shut down so lame duck mode (10s grace + 30s eviction in
+      # nats-configmap.yaml) finishes before Kubernetes sends SIGKILL.
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: {{ $name }}
+          image: "{{ include "database.imageRegistry" $ }}{{ $nats.image.repository }}:{{ $nats.image.tag }}"
+          imagePullPolicy: {{ $.Values.global.imagePullPolicy }}
+          args:
+            - --config
+            - /etc/nats/nats-server.conf
+          {{- include "zymtrace.resourceConfig" (list $ "nats") | nindent 10 }}
+          ports:
+            - name: client
+              containerPort: {{ $nats.service.client.port }}
+            - name: monitor
+              containerPort: {{ $nats.service.monitor.port }}
+            {{- if gt $replicas 1 }}
+            - name: cluster
+              containerPort: {{ $nats.service.cluster.port }}
+            {{- end }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- with include "zymtrace.natsGoMemLimitBytes" $ }}
+            - name: GOMEMLIMIT
+              value: {{ . | quote }}
+            {{- end }}
+            - name: NATS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "zymtrace.resourceName" (list $ "nats-secrets") }}
+                  key: NATS_PASSWORD
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nats
+              readOnly: true
+            - name: data
+              mountPath: /data
+            - name: pid
+              mountPath: /var/run/nats
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - nats-server
+                  - -sl=ldm=/var/run/nats/nats.pid
+          # We run probes via exec over loopback so nats-network-policy.yaml stays closed
+          # to node and kubelet traffic on the monitor port.
+          # Startup and liveness use js-enabled-only=true to check that JetStream is up.
+          # Checking Raft or stream health here would make Kubernetes kill a restarting pod
+          # while it is still catching up with its peers.
+          startupProbe:
+            exec:
+              command:
+                - wget
+                - -qO-
+                - http://127.0.0.1:{{ $nats.service.monitor.port }}/healthz?js-enabled-only=true
+            periodSeconds: {{ $nats.healthProbes.startup.periodSeconds }}
+            timeoutSeconds: {{ $nats.healthProbes.startup.timeoutSeconds }}
+            failureThreshold: {{ $nats.healthProbes.startup.failureThreshold }}
+          livenessProbe:
+            exec:
+              command:
+                - wget
+                - -qO-
+                - http://127.0.0.1:{{ $nats.service.monitor.port }}/healthz?js-enabled-only=true
+            periodSeconds: {{ $nats.healthProbes.liveness.periodSeconds }}
+            timeoutSeconds: {{ $nats.healthProbes.liveness.timeoutSeconds }}
+            failureThreshold: {{ $nats.healthProbes.liveness.failureThreshold }}
+          # Readiness uses js-server-only=true so this pod joins the client Service only
+          # after it joins the JetStream meta group, while tolerating individual streams
+          # that are still catching up.
+          readinessProbe:
+            exec:
+              command:
+                - wget
+                - -qO-
+                - http://127.0.0.1:{{ $nats.service.monitor.port }}/healthz?js-server-only=true
+            periodSeconds: {{ $nats.healthProbes.readiness.periodSeconds }}
+            timeoutSeconds: {{ $nats.healthProbes.readiness.timeoutSeconds }}
+            failureThreshold: {{ $nats.healthProbes.readiness.failureThreshold }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "zymtrace.resourceName" (list $ "nats-config") }}
+        - name: pid
+          emptyDir: {}
+        {{- if eq $nats.storage.type "persistent" }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ $instance }}
+        {{- else }}
+        - name: data
+          emptyDir:
+            sizeLimit: {{ $nats.storage.size }}
+        {{- end }}
+{{- end }}
+
+---
+# We expose a ClusterIP Service so clients load-balance across ready NATS pods.
+# Cluster routes address individual pods by DNS name through the headless Service below.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "zymtrace.labels" . | nindent 4 }}
+spec:
+  ports:
+    - name: client
+      port: {{ $nats.service.client.port }}
+      targetPort: client
+    - name: monitor
+      port: {{ $nats.service.monitor.port }}
+      targetPort: monitor
+  selector:
+    app: {{ $name }}
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $headless }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "zymtrace.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  # We publish DNS records for unready pods so servers can resolve peer routes at boot.
+  # Without this, Kubernetes hides pod DNS until readiness passes, which deadlocks
+  # because a server cannot pass readiness until it connects to its peers.
+  publishNotReadyAddresses: true
+  ports:
+    - name: client
+      port: {{ $nats.service.client.port }}
+      targetPort: client
+    {{- if gt $replicas 1 }}
+    - name: cluster
+      port: {{ $nats.service.cluster.port }}
+      targetPort: cluster
+    {{- end }}
+  selector:
+    app: {{ $name }}
+{{- if and (gt $replicas 1) $nats.podDisruptionBudget.enabled }}
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "zymtrace.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: {{ $name }}
+{{- end }}
+{{- end }}

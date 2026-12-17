@@ -1,0 +1,50 @@
+{{- if and .Values.services.activateNetworkPolicies (eq .Values.nats.mode "create") (lookup "apiregistration.k8s.io/v1" "APIService" "" "v1.networking.k8s.io") }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "zymtrace.resourceName" (list . "nats-network-policy") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "zymtrace.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ include "zymtrace.resourceName" (list . "nats") }}
+  policyTypes:
+  - Ingress
+  ingress:
+  # We allow client traffic from ingest (publishes blocks), worker (consumes blocks),
+  # and migrate (creates the JetStream streams).
+  - from:
+    - podSelector:
+        matchLabels:
+          app: {{ include "zymtrace.resourceName" (list . "ingest") }}
+    - podSelector:
+        matchLabels:
+          app: {{ include "zymtrace.resourceName" (list . "worker") }}
+    - podSelector:
+        matchLabels:
+          app: {{ include "zymtrace.resourceName" (list . "migrate") }}
+    ports:
+    - protocol: TCP
+      port: {{ .Values.nats.create.service.client.port }}
+  # We allow migrate to read the monitor port so its wait-for-nats init container can
+  # check the health of each server before migrate updates the JetStream streams.
+  - from:
+    - podSelector:
+        matchLabels:
+          app: {{ include "zymtrace.resourceName" (list . "migrate") }}
+    ports:
+    - protocol: TCP
+      port: {{ .Values.nats.create.service.monitor.port }}
+  {{- if gt (int .Values.nats.create.replicas) 1 }}
+  # We allow NATS pods to talk to each other on the cluster route port for Raft and routing.
+  - from:
+    - podSelector:
+        matchLabels:
+          app: {{ include "zymtrace.resourceName" (list . "nats") }}
+    ports:
+    - protocol: TCP
+      port: {{ .Values.nats.create.service.cluster.port }}
+  {{- end }}
+{{- end }}

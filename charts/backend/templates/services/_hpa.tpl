@@ -5,12 +5,13 @@
 {{- $commonHpa := $root.Values.services.common.hpa -}}
 {{- $hpaEnabled := false -}}
 
+{{- if and $commonHpa (hasKey $commonHpa "enabled") -}}
+  {{- $hpaEnabled = $commonHpa.enabled -}}
+{{- end -}}
 {{- if hasKey $serviceValues "hpa" -}}
   {{- if hasKey $serviceValues.hpa "enabled" -}}
     {{- $hpaEnabled = $serviceValues.hpa.enabled -}}
   {{- end -}}
-{{- else if and $commonHpa (hasKey $commonHpa "enabled") -}}
-  {{- $hpaEnabled = $commonHpa.enabled -}}
 {{- end -}}
 
 {{- if and $hpaEnabled (hasKey $serviceValues "replicas") -}}

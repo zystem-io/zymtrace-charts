@@ -1,0 +1,56 @@
+{{- if eq .Values.nats.mode "create" }}
+{{- $nats := .Values.nats.create }}
+{{- $replicas := int $nats.replicas }}
+{{- $routes := list }}
+{{- range $host := splitList " " (include "zymtrace.natsServerHosts" .) }}
+{{- $routes = append $routes (printf "nats://%s:%v" $host $nats.service.cluster.port) }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "zymtrace.resourceName" (list $ "nats-config") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "zymtrace.labels" . | nindent 4 }}
+data:
+  nats-server.conf: |
+    server_name: $POD_NAME
+    listen: 0.0.0.0:{{ $nats.service.client.port }}
+    http: 0.0.0.0:{{ $nats.service.monitor.port }}
+    # We write the server PID here so the pod preStop hook can trigger lame duck mode.
+    pid_file: /var/run/nats/nats.pid
+
+    max_payload: {{ include "zymtrace.natsMaxPayload" . }}
+    max_pending: {{ $nats.config.maxPending }}
+
+    # Dropping all clients at once during a restart causes a reconnect storm on the other servers.
+    # In lame duck mode, the server stops accepting new connections, waits out the grace period,
+    # and gradually evicts existing clients over the duration.
+    lame_duck_grace_period: 10s
+    lame_duck_duration: 30s
+
+    jetstream {
+      store_dir: /data
+      max_memory_store: {{ $nats.config.jetstream.maxMemoryStore }}
+      # We cap max_file_store at 90% of nats.create.storage.size so 10% stays free for
+      # filesystem metadata, Raft logs, consumer state, and block overhead.
+      max_file_store: {{ include "zymtrace.natsMaxFileStoreBytes" . }}
+    }
+    {{- if gt $replicas 1 }}
+
+    cluster {
+      name: {{ $nats.config.clusterName }}
+      listen: 0.0.0.0:{{ $nats.service.cluster.port }}
+      # By default, NATS gossips peer pod IPs to clients for reconnects.
+      # Pod IPs change on restart, so we disable advertising to keep clients reconnecting
+      # through the Kubernetes Service.
+      no_advertise: true
+      routes: [{{ join ", " $routes }}]
+    }
+    {{- end }}
+
+    authorization {
+      user: {{ $nats.config.user | quote }}
+      password: $NATS_PASSWORD
+    }
+{{- end }}

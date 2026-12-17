@@ -95,6 +95,26 @@ spec:
               echo "GCP CloudSQL proxy is ready."
           {{- include "zymtrace.serviceEnvConfig" (list . "migrate") | nindent 10 }}
         {{- end }}
+
+        {{- if eq .Values.nats.mode "create" }}
+        # A stream is offline until the server that stores it rejoins the cluster, and an
+        # upgrade that changes the NATS pods restarts all servers at once. The migrate
+        # container updates every stream, so we wait until each server reports full health.
+        - name: wait-for-nats
+          image: "{{ include "database.imageRegistry" . }}{{ .Values.nats.create.image.repository }}:{{ .Values.nats.create.image.tag }}"
+          imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+          command:
+            - /bin/sh
+            - -c
+            - |
+              for host in {{ include "zymtrace.natsServerHosts" . }}; do
+                until wget -qO- -T 3 "http://${host}:{{ .Values.nats.create.service.monitor.port }}/healthz"; do
+                  echo "Waiting for NATS server ${host} to be ready..."
+                  sleep 5
+                done
+              done
+              echo "NATS is ready."
+        {{- end }}
       containers:
         - name: migrate
           image: "{{ include "zymtrace.imageRegistry" . }}{{ include "zymtrace.repositoryName" (list $ "migrate") }}:{{ include "zymtrace.serviceTag" (list . "migrate") }}"

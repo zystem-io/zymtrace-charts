@@ -1,6 +1,10 @@
 {{- include "zymtrace.validateMode" (list "clickhouse" .Values.clickhouse.mode) }}
 {{- include "zymtrace.validateMode" (list "postgres" .Values.postgres.mode) }}
 {{- include "zymtrace.validateMode" (list "storage" .Values.storage.mode) }}
+{{- include "zymtrace.validateMode" (list "nats" .Values.nats.mode) }}
+{{- if and (eq .Values.nats.mode "use_existing") (not .Values.nats.use_existing.addr) }}
+{{- fail "nats.mode is \"use_existing\" but nats.use_existing.addr is empty" }}
+{{- end }}
 {{- include "zymtrace.validateAuthType" . }}
 {{- if eq .Values.clickhouse.mode "use_existing" }}
 {{- if .Values.clickhouse.use_existing.host }}
@@ -61,6 +65,10 @@ data:
   WEB__METRICS__CLICKHOUSE__ADDR: "http://{{ include "zymtrace.resourceName" (list $ "clickhouse") }}:{{ .Values.clickhouse.create.service.http.port }}"
   WEB__METRICS__CLICKHOUSE__DATABASE: "{{ .Values.clickhouse.create.config.database }}_metrics"
 
+  WORKER__CLICKHOUSE__USERNAME: "{{ .Values.clickhouse.create.config.user }}"
+  WORKER__CLICKHOUSE__ADDR: "http://{{ include "zymtrace.resourceName" (list $ "clickhouse") }}:{{ .Values.clickhouse.create.service.http.port }}"
+  WORKER__CLICKHOUSE__DATABASE: "{{ .Values.clickhouse.create.config.database }}_profiling"
+
   {{- else }}
 
   INGEST__CLICKHOUSE__USERNAME: "{{ .Values.clickhouse.use_existing.user }}"
@@ -81,12 +89,18 @@ data:
   WEB__METRICS__CLICKHOUSE__ADDR: "{{ .Values.clickhouse.use_existing.host }}"
   WEB__METRICS__CLICKHOUSE__DATABASE: "{{ .Values.clickhouse.use_existing.database }}_metrics"
 
+  WORKER__CLICKHOUSE__USERNAME: "{{ .Values.clickhouse.use_existing.user }}"
+  WORKER__CLICKHOUSE__ADDR: "{{ .Values.clickhouse.use_existing.host }}"
+  WORKER__CLICKHOUSE__DATABASE: "{{ .Values.clickhouse.use_existing.database }}_profiling"
+  WORKER__CLICKHOUSE__AUTO_CREATE_DBS: {{ .Values.clickhouse.use_existing.autoCreateDBs | default false | quote }}
+
   # Distributed CH envs
   {{- if .Values.clickhouse.use_existing.clusterName }}
   INGEST__CLICKHOUSE__CLUSTER_NAME: "{{ .Values.clickhouse.use_existing.clusterName }}"
   INGEST__METRICS__CLICKHOUSE__CLUSTER_NAME: "{{ .Values.clickhouse.use_existing.clusterName }}"
   WEB__CLICKHOUSE__CLUSTER_NAME: "{{ .Values.clickhouse.use_existing.clusterName }}"
   WEB__METRICS__CLICKHOUSE__CLUSTER_NAME: "{{ .Values.clickhouse.use_existing.clusterName }}"
+  WORKER__CLICKHOUSE__CLUSTER_NAME: "{{ .Values.clickhouse.use_existing.clusterName }}"
   #INGEST__CLICKHOUSE__SUPPORTS_DISTRIBUTED_ASYNC_INSERT: "false"
   #INGEST__METRICS__CLICKHOUSE__SUPPORTS_DISTRIBUTED_ASYNC_INSERT: "false"
   {{- end }}
@@ -186,6 +200,39 @@ data:
   SYMDB__POSTGRES__POOL_SIZE: {{ .Values.services.symdb.postgresPoolSize | default 8 | int | quote }}
   WEB__POSTGRES__POOL_SIZE: {{ .Values.services.web.postgresPoolSize | default 4 | int | quote }}
   WORKER__POSTGRES__POOL_SIZE: {{ .Values.services.worker.postgresPoolSize | default 1 | int | quote }}
+
+  # NATS JetStream: ingest publishes event blocks and worker consumes them.
+  {{- $natsAddr := "" }}
+  {{- $natsUser := "" }}
+  {{- if eq .Values.nats.mode "create" }}
+  {{- $natsAddr = printf "nats://%s:%v" (include "zymtrace.resourceName" (list $ "nats")) .Values.nats.create.service.client.port }}
+  {{- $natsUser = .Values.nats.create.config.user }}
+  {{- else }}
+  {{- $natsAddr = .Values.nats.use_existing.addr }}
+  {{- $natsUser = .Values.nats.use_existing.user }}
+  {{- end }}
+  INGEST__NATS__ADDR: {{ $natsAddr | quote }}
+  INGEST__NATS__USERNAME: {{ $natsUser | quote }}
+  WORKER__NATS__ADDR: {{ $natsAddr | quote }}
+  WORKER__NATS__USERNAME: {{ $natsUser | quote }}
+
+  # Stream retention and replication settings that migrate applies when creating JetStream streams.
+  {{- $streams := .Values.nats.streams }}
+  {{- $streamReplicas := $streams.replicas }}
+  {{- if and (eq .Values.nats.mode "create") (gt (int $streamReplicas) (int .Values.nats.create.replicas)) }}
+  {{- fail (printf "nats.streams.replicas (%v) exceeds nats.create.replicas (%v)" $streamReplicas .Values.nats.create.replicas) }}
+  {{- end }}
+  INGEST__PROFILING__BLOCK_PUBLISHER__STREAM_MAX_AGE_SEC: {{ $streams.maxAgeSec | int | quote }}
+  INGEST__PROFILING__BLOCK_PUBLISHER__STREAM_MAX_BYTES: {{ include "zymtrace.natsStreamMaxBytes" . | quote }}
+  INGEST__PROFILING__BLOCK_PUBLISHER__STREAM_NUM_REPLICAS: {{ $streamReplicas | int | quote }}
+  INGEST__PROFILING__BLOCK_PUBLISHER__STREAM_COMPRESSION: {{ $streams.compression | quote }}
+  # Without the KV buckets no worker consumes any stream, so they get a copy on every NATS server
+  # (JetStream allows at most 5). The chart does not know how many servers an external NATS has.
+  {{- $kvReplicas := $streamReplicas }}
+  {{- if eq .Values.nats.mode "create" }}
+  {{- $kvReplicas = min 5 (int .Values.nats.create.replicas) }}
+  {{- end }}
+  WORKER__PROFILING__KV_NUM_REPLICAS: {{ $kvReplicas | int | quote }}
 
   # Metric reporter configuration (services report metrics to the ingest trusted endpoint).
   {{- if and (hasKey .Values.metricReporter "enabled") (not .Values.metricReporter.enabled) }}

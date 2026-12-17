@@ -43,4 +43,14 @@ spec:
       port: {{ .Values.clickhouse.create.service.http.port }}
     - protocol: TCP
       port: {{ .Values.clickhouse.create.service.native.port }}
+  # We allow worker pods to write consumed profiling data into ClickHouse.
+  - from:
+    - podSelector:
+        matchLabels:
+          app: {{ include "zymtrace.resourceName" (list . "worker") }}
+    ports:
+    - protocol: TCP
+      port: {{ .Values.clickhouse.create.service.http.port }}
+    - protocol: TCP
+      port: {{ .Values.clickhouse.create.service.native.port }}
 {{- end }}

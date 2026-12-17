@@ -1,5 +1,5 @@
 #  Zymtrace Backend Chart
-![Chart: 26.12.2](https://img.shields.io/badge/Chart-26.12.2-blue) ![App: 26.12.2](https://img.shields.io/badge/App-26.12.2-yellow)
+![Chart: 26.12.3](https://img.shields.io/badge/Chart-26.12.3-blue) ![App: 26.12.3](https://img.shields.io/badge/App-26.12.3-yellow)
 
 Deploy zymtrace's self-hosted backend services - a complete observability platform for CPU and GPU profiling.
 
@@ -202,6 +202,17 @@ storage:
       secretKey: "your-hmac-secret-key"
 ```
 
+### With External NATS
+
+```yaml
+nats:
+  mode: "use_existing"
+  use_existing:
+    addr: "nats://nats.example.com:4222"
+    user: "zymtrace"
+    passwordSecretName: "zymtrace-nats"  # key: password
+```
+
 ### With AI Assistant
 
 ```yaml
@@ -233,8 +244,9 @@ aiAssistant:
 
 NetworkPolicies are **enabled by default** and restrict database access:
 
-- **PostgreSQL**: Only accessible from `migrate`, `identity`, and `symdb` services
-- **ClickHouse**: Only accessible from `ingest` and `web` services
+- **PostgreSQL**: Only accessible from `migrate`, `identity`, `symdb`, `web` and `worker` services
+- **ClickHouse**: Only accessible from `ingest`, `web`, `worker` and `migrate` services
+- **NATS**: Only accessible from `ingest`, `worker` and `migrate` services, plus the other NATS servers on the cluster port
 
 To disable (e.g., for Flannel clusters):
 
@@ -257,6 +269,9 @@ services:
       targetCPUUtilizationPercentage: 60
       targetMemoryUtilizationPercentage: 70
 ```
+
+Settings under `services.<service>.hpa` override `services.common.hpa` for that service.
+`targetMemoryUtilizationPercentage: 0` disables scaling on memory; `ingest`, `symdb` and `worker` use it by default.
 
 ## Values
 
@@ -446,13 +461,74 @@ For detailed AI Assistant configuration, see the [AI Assistant documentation](ht
 | storage.use_existing.gcs.secretKey | string | GCS HMAC secret key |
 | storage.buckets.symbols | string | Symbol storage bucket name |
 
+### NATS Configuration
+
+NATS JetStream queues profiling events between `ingest` and `worker`. The default is a single
+server with one persistent volume. 
+
+`nats.create.replicas: 3` runs a cluster that spreads the streams over three servers.
+
+Streams are not replicated by default. If you need HA, set `nats.streams.replicas: 3`. The KV
+buckets through which the `worker` replicas coordinate get a copy on every NATS server (at most 5)
+in `create` mode, and `nats.streams.replicas` copies in `use_existing` mode.
+
+In `create` mode, set the NATS replica storage size (`nats.create.storage.size`, at least `4Gi`).
+The chart automatically sets JetStream's `max_file_store` to 90% of that size and caps each of the
+112 streams (96 event + 16 symbol) at `floor(max_file_store / 112)`.
+
+In `use_existing` mode, set `nats.use_existing.streamMaxBytes` (at least `32Mi`)
+and configure each external NATS server with JetStream enabled, `max_payload` of exactly `32MB`,
+`max_pending >= 4GB` (with a memory limit at least `4Gi` higher), `max_file_store >= 112 × streamMaxBytes`, 
+and disk at least `max_file_store / 0.9`.
+
+Stream compression (`nats.streams.compression`) is disabled by default. Setting it to `true`
+enables S2 compression on disk. Stream limits count uncompressed bytes, so compression saves disk
+space and disk writes without increasing how many messages a stream holds. A NATS server applies
+a changed setting to existing streams only after it restarts
+(`kubectl rollout restart statefulset -l app=<namePrefix>-nats`, where `<namePrefix>` is
+`global.namePrefix`, default `zymtrace`), and only to newly written data.
+
+| Key | Type | Description |
+|-----|------|-------------|
+| nats.mode | string | Mode: "create" or "use_existing" |
+| nats.nodeSelector | object | Node selector for NATS |
+| nats.tolerations | list | Tolerations for NATS |
+| nats.affinity | object | Affinity rules for NATS; with `replicas > 1` defaults to preferred anti-affinity across nodes |
+| nats.streams.maxAgeSec | int | Seconds a message stays in a stream before the oldest are discarded |
+| nats.streams.replicas | int | Copies of every message across NATS servers (1–5, default 1); must not exceed `nats.create.replicas`. In `use_existing` mode, also the copies of the worker KV buckets |
+| nats.streams.compression | bool | S2-compress the stream files on disk (default `false`) |
+| nats.create.image.repository | string | NATS image repository |
+| nats.create.image.tag | string | NATS image tag |
+| nats.create.config.user | string | NATS username |
+| nats.create.config.password | string | NATS password |
+| nats.create.config.maxPending | string | Per-client server buffer before the client is dropped as a slow consumer |
+| nats.create.config.jetstream.maxMemoryStore | string | JetStream memory store limit |
+| nats.create.config.clusterName | string | NATS cluster name (replicas > 1) |
+| nats.create.service.client.port | int | Client port |
+| nats.create.service.cluster.port | int | Cluster route port (replicas > 1) |
+| nats.create.service.monitor.port | int | Monitoring port (`/healthz`, `/varz`) |
+| nats.create.replicas | int | Number of NATS servers: 1, or an odd number (3, 5) for a JetStream cluster |
+| nats.create.podDisruptionBudget.enabled | bool | Create a PodDisruptionBudget with `maxUnavailable: 1` (replicas > 1) |
+| nats.create.resources | object | NATS resource requests/limits; memory limit must be at least `4Gi` above `maxPending` (`GOMEMLIMIT` is set to 80% of it) |
+| nats.create.storage.type | string | Storage type: "persistent" (one PVC per server) or "empty_dir" |
+| nats.create.storage.size | string | NATS replica storage size (per-replica PVC size, minimum `4Gi`); JetStream `max_file_store` (90%) and per-stream `max_bytes` (`floor(max_file_store / 112)`) derive from this |
+| nats.create.storage.className | string | Storage class name |
+| nats.create.healthProbes | object | Startup, liveness and readiness probe timings |
+| nats.use_existing.addr | string | External NATS URL (`nats://host:4222`); JetStream must be enabled |
+| nats.use_existing.user | string | External NATS username |
+| nats.use_existing.password | string | External NATS password |
+| nats.use_existing.passwordSecretName | string | Existing Secret holding the password; takes precedence over `password` |
+| nats.use_existing.passwordSecretKey | string | Key inside that Secret |
+| nats.use_existing.streamMaxBytes | string/int | Per-stream byte cap across all 112 streams (default `"256Mi"`, minimum `32Mi`) |
+
 ### Services Configuration
 
 | Key | Type | Description |
 |-----|------|-------------|
 | services.activateNetworkPolicies | bool | Enable NetworkPolicy creation |
 | services.healthProbes.liveness | bool | Enable liveness probes for all services |
-| services.healthProbes.readiness | bool | Enable readiness probes for all services |
+| services.healthProbes.readiness | bool | Default readiness setting for services without an override (default `false`) |
+| services.ingest.healthProbes.readiness | bool | Enable the ingest readiness probe (default `true`). Set to `false` to disable it even when global readiness is enabled. |
 | services.common.imageTag | string | Common image tag for all services |
 | services.common.nodeSelector | object | Common node selector for all services |
 | services.common.tolerations | list | Common tolerations for all services |
@@ -462,7 +538,8 @@ For detailed AI Assistant configuration, see the [AI Assistant documentation](ht
 | services.common.hpa.minReplicas | int | Default minimum replicas for HPA |
 | services.common.hpa.maxReplicas | int | Default maximum replicas for HPA |
 | services.common.hpa.targetCPUUtilizationPercentage | int | Default CPU target for HPA |
-| services.common.hpa.targetMemoryUtilizationPercentage | int | Default memory target for HPA |
+| services.common.hpa.targetMemoryUtilizationPercentage | int | Default memory target for HPA; `0` disables scaling on memory |
+| services.common.hpa.behavior | object | Scale-up and scale-down rules for HPA |
 
 ### Individual Service Configuration
 
@@ -482,6 +559,7 @@ Each service (`ingest`, `web`, `symdb`, `ui`, `identity`, `migrate`, `gateway`) 
 | services.&lt;service&gt;.hpa.enabled | bool | Enable HPA for this service |
 | services.&lt;service&gt;.hpa.minReplicas | int | Minimum replicas for HPA |
 | services.&lt;service&gt;.hpa.maxReplicas | int | Maximum replicas for HPA |
+| services.&lt;service&gt;.hpa.targetMemoryUtilizationPercentage | int | Memory target for HPA (`ingest`, `symdb` and `worker` default to `0`) |
 | services.&lt;service&gt;.postgresPoolSize | int | Max PostgreSQL connections per pod (`identity`: 16, `symdb`: 8, `web`: 4, `worker`: 1) |
 
 ### Gateway Service
